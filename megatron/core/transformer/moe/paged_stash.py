@@ -321,8 +321,8 @@ class PagedTensor:
             prefix_elements = prefix_rows * self.hidden_size
             with torch.cuda.stream(offload_stream):
                 # Use the original dtype for the pinned-to-device prefix copy.
-                prefix = restored[:prefix_elements].view(self.dtype).view(
-                    prefix_rows, self.hidden_size
+                prefix = (
+                    restored[:prefix_elements].view(self.dtype).view(prefix_rows, self.hidden_size)
                 )
                 prefix.copy_(self._pinned_offload_buffer[:prefix_rows], non_blocking=True)
                 restored[prefix_elements:valid_elements].copy_(suffix)
@@ -1049,7 +1049,9 @@ class PagedStashManager:
         recording_rows = None
         if self.status == 'capture':
             num_tokens = self.num_tokens_tensor.item()
-            recording_rows = num_tokens // SCALE_INV_BLOCK_SIZE if columnwise_scale_inv else num_tokens
+            recording_rows = (
+                num_tokens // SCALE_INV_BLOCK_SIZE if columnwise_scale_inv else num_tokens
+            )
 
             if (dtype, hidden_size) not in self.temp_tokens_across_vp_stages:
                 self.temp_tokens_across_vp_stages[dtype, hidden_size] = 0
@@ -1064,7 +1066,7 @@ class PagedStashManager:
             )
 
             # Track avg tokens across vp stages (if provided) using the same accumulation model.
-            # Stash buffer sizing uses full avg_num_tokens (unchanged by paged_stash_offload_factor).
+            # Stash buffer sizing uses the full avg_num_tokens regardless of offload factor.
             if avg_num_tokens is not None:
                 self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] += (
                     avg_num_tokens
@@ -1088,7 +1090,8 @@ class PagedStashManager:
                 pinned_offload_buffer = pool.pop()
             else:
                 assert self.status == 'capture', (
-                    f"Pinned buffer pool empty for key {key}; expected pre-allocation during capture."
+                    f"Pinned buffer pool empty for key {key}; "
+                    "expected pre-allocation during capture."
                 )
                 pinned_offload_buffer = torch.empty(
                     (offload_tokens, hidden_size), dtype=dtype, device='cpu', pin_memory=True
