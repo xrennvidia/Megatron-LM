@@ -1425,6 +1425,7 @@ def _init_gtp_runtime_attrs(obj):
     obj._ag_ticket_fwd = None
     obj._ag_ticket_bwd = None
     obj._prefetch_handle = None
+    obj._prefetch_fwd = None
     obj._need_weight_prefetch = True
     # Per-direction prefetch opt-outs (default True). The embedding weight needs no bwd AG
     # (wgrad is a token-indexed scatter-add, input non-differentiable). classify_gtp_chains()
@@ -2163,6 +2164,8 @@ class GTPShardedParam(torch.nn.Parameter):
             if async_op:
                 event = self._recompute_ag_event if recompute else self.ag_event
                 event.record()
+                if not recompute:
+                    self._prefetch_fwd = fwd
                 handle = None
 
         result = results if self.is_routed_expert else results[0]
@@ -2233,6 +2236,19 @@ class GTPShardedParam(torch.nn.Parameter):
             return _holds_gather(get_global_GTP_cache().stamp_of(self, fwd), self, fwd)
         return self._prefetch_handle is not None or getattr(self, "_already_ag_drained", False)
 
+    def prefetched_group_event(self, fwd):
+        """Completion event for this direction's issued, still-unconsumed gather.
+
+        A repeated MTP invocation can lack a predecessor-issued gather even though its
+        weight still has a cache ticket. A peek or graph drain retires the work handle
+        but preserves the event handoff until the GEMM consumes it.
+        """
+        if self._residency_enabled():
+            return self.ag_event if self._prefetch_available(fwd) else None
+        if self._prefetch_fwd == fwd and self._prefetch_available(fwd):
+            return self.ag_event
+        return None
+
     def _prefetch_unless_resident(self, fwd: bool, consumer, nvtx_label=None) -> None:
         """Prefetch this weight on an eager chain, unless its buffers already hold it or
         ``consumer`` is reading one of them (its GEMM is not queued yet).
@@ -2280,11 +2296,8 @@ class GTPShardedParam(torch.nn.Parameter):
                     "cache.get() would return stale data. Check the chain's "
                     "_need_weight_prefetch flag and issuer's prefetch logic."
                 )
-        # This handoff marker is specific to CUDA graphs: capture-side wait_async_comms drains
-        # the producer's Work handle and sets it. In eager execution, the consumer drains the
-        # handle directly instead.
-        _was_drained = getattr(self, "_already_ag_drained", False)
-        if _was_drained:
+        # A replica peek or CUDA graph drain can retire the Work before the GEMM.
+        if getattr(self, "_already_ag_drained", False):
             # The producer consumed the Work handle and recorded ag_event. Clear the host-side
             # handoff marker, but retain the event wait that orders this consumer after the AG.
             self._already_ag_drained = False
@@ -2316,12 +2329,6 @@ class GTPShardedParam(torch.nn.Parameter):
             if callback is not None:
                 callback(fwd)
 
-    def ensure_group_prefetch(self, fwd):
-        """Issue a missing gather for the current consume without advancing the chain."""
-        if GTP_CONFIG.weight_prefetch and not self._prefetch_available(fwd):
-            label = self._debug_name + (".fwd" if fwd else ".bwd") + ".peek"
-            self._issue_weight_prefetch(fwd, label)
-
     def _peek_gathered_weight(self, fwd: bool):
         """Return this weight's gathered tensor(s) WITHOUT consuming it in the prefetch chain.
 
@@ -2339,7 +2346,7 @@ class GTPShardedParam(torch.nn.Parameter):
         * no prefetch (chain head, first iteration, MTP's second consume of a repeated layer):
           issue this weight's AG asynchronously, as a predecessor would have, then drain and mark
           it the same way; the consume reads it through the marker instead of gathering again;
-        * ``weight_prefetch`` off: a synchronous gather, which the consume repeats (debug mode).
+        * ``weight_prefetch`` off: gather on demand and hand the same result to the GEMM.
 
         The returned tensors are the cache buffers the consume hands out (nothing recycles their
         tickets before it), padding stripped; unlike the consume's result they are not detached
@@ -2350,9 +2357,15 @@ class GTPShardedParam(torch.nn.Parameter):
                 f"[GTP] {self._debug_name}: peeking a gathered weight inside an activation-"
                 "recompute phase is not supported (the recompute chain owns other buffers)."
             )
-        if not GTP_CONFIG.weight_prefetch:
-            return self._all_gather_weight_on_demand(fwd)
-        self.ensure_group_prefetch(fwd)
+        if self.prefetched_group_event(fwd) is None:
+            if not GTP_CONFIG.weight_prefetch:
+                result = self._all_gather_weight_on_demand(fwd)
+                self.ag_event.record()
+                self._prefetch_fwd = fwd
+                self._already_ag_drained = True
+                return result
+            label = self._debug_name + (".fwd" if fwd else ".bwd") + ".peek"
+            self._issue_weight_prefetch(fwd, label)
         if self._prefetch_handle is not None:
             self._wait_param_gather()
         self._already_ag_drained = True
@@ -2417,7 +2430,7 @@ class GTPShardedParam(torch.nn.Parameter):
 
         # A successor's prefetch or a peek's own AG: either way an AG was issued for this
         # consume (the chain tail only ever has the latter). With residency: a resident gather.
-        if GTP_CONFIG.weight_prefetch and self._prefetch_available(False):
+        if self.prefetched_group_event(False) is not None:
             result = self._get_prefetched_weight(False)
         else:
             result = self._all_gather_weight_on_demand(False)
@@ -2472,7 +2485,7 @@ class GTPShardedParam(torch.nn.Parameter):
         # Consume current weight.
         if use_recompute_chain and self._recompute_prev is not None:
             result = self._get_recompute_prefetched_weight()
-        elif not in_recompute and GTP_CONFIG.weight_prefetch and self._prefetch_available(True):
+        elif not in_recompute and self.prefetched_group_event(True) is not None:
             # A predecessor's prefetch or a peek's own AG (chain head, first iteration, MTP
             # second consume): an AG was issued for this consume either way. With residency: a
             # resident gather.
