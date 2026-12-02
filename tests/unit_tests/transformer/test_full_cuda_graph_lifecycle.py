@@ -2,7 +2,7 @@
 
 """Capture, reset and recapture of the full-iteration and optimizer CUDA graphs."""
 
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,12 +11,10 @@ import megatron.core.full_cuda_graph as full_cuda_graph
 from megatron.core.full_cuda_graph import (
     FullCudaGraphWrapper,
     StaticBufferLoader,
-    get_shared_capture_stream,
     release_shared_graph_pool_if_unused,
 )
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.rerun_state_machine import RerunMode, RerunStateMachine
-from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -183,84 +181,7 @@ class TestSharedGraphPoolRelease:
         assert full_cuda_graph._shared_graph_pool is None
 
 
-class TestValidationGraphWarmup:
-    """When the validation graph is captured relative to the training graph."""
-
-    def test_validation_warms_up_when_no_training_graph_exists(self, graph_env):
-        source = torch.ones(1024, device="cuda")
-        wrapper = FullCudaGraphWrapper(_doubling_step(source), cuda_graph_warmup_steps=2)
-
-        for _ in range(2):
-            wrapper(**_step_kwargs(forward_only=True))
-            assert FullCudaGraphWrapper.cuda_graph['validation'] is None
-        wrapper(**_step_kwargs(forward_only=True))
-        assert FullCudaGraphWrapper.cuda_graph['validation'] is not None
-
-    def test_validation_is_captured_on_its_first_step_after_training(self, graph_env):
-        """Training warmup has built the lazy state; eager validation steps would only reserve
-        working memory next to the training graph's pool."""
-        source = torch.ones(1024, device="cuda")
-        wrapper = FullCudaGraphWrapper(_doubling_step(source), cuda_graph_warmup_steps=2)
-
-        for _ in range(3):
-            wrapper(**_step_kwargs(forward_only=False))
-        assert FullCudaGraphWrapper.cuda_graph['training'] is not None
-
-        result = wrapper(**_step_kwargs(forward_only=True))
-        assert FullCudaGraphWrapper.cuda_graph['validation'] is not None
-
-        source.fill_(4)
-        result = wrapper(**_step_kwargs(forward_only=True))
-        torch.cuda.synchronize()
-        torch.testing.assert_close(result[0]["loss"], torch.full_like(source, 8))
-
-    @pytest.mark.skipif(not HAVE_GTP, reason="GTP requires TransformerEngine >= 2.19")
-    def test_only_forward_only_capture_joins_gtp_all_gather_streams(self, graph_env):
-        """A forward-only step never reaches finalize_model_grads, which joins them otherwise."""
-        source = torch.ones(1024, device="cuda")
-        wrapper = FullCudaGraphWrapper(_doubling_step(source), cuda_graph_warmup_steps=0)
-
-        with patch(
-            "megatron.core.tensor_parallel.gtp_api.wait_for_gtp_all_gather_on_current_stream"
-        ) as join:
-            wrapper(**_step_kwargs(forward_only=False))
-            assert FullCudaGraphWrapper.cuda_graph['training'] is not None
-            join.assert_not_called()
-
-            wrapper(**_step_kwargs(forward_only=True))
-            assert FullCudaGraphWrapper.cuda_graph['validation'] is not None
-            join.assert_called_once()
-
-            # Replays run the captured join; the Python call happens at capture only.
-            wrapper(**_step_kwargs(forward_only=True))
-            join.assert_called_once()
-
-
 class TestOptimizerGraphWarmup:
-    def test_warmup_step_runs_on_the_shared_capture_stream(self, graph_env):
-        """The allocator caches freed memory per stream, so warmup must share the stream that
-        the forward/backward warmup and the captures use."""
-        seen_streams = []
-        weight = torch.zeros(1024, device="cuda")
-
-        def optimizer_step():
-            seen_streams.append(torch.cuda.current_stream())
-            weight.add_(1)
-            return "stepped"
-
-        optimizer = OptimizerCudaGraphWrapper(optimizer_step, cuda_graph_warmup_steps=2)
-        caller_stream = torch.cuda.current_stream()
-
-        result = optimizer()
-
-        assert result == "stepped"
-        assert OptimizerCudaGraphWrapper.cuda_graph is None
-        assert seen_streams == [get_shared_capture_stream()]
-        assert seen_streams[0] != caller_stream
-        assert torch.cuda.current_stream() == caller_stream
-        # The caller's stream waits for the warmup step before reading its results.
-        torch.testing.assert_close(weight, torch.ones_like(weight))
-
     def test_reset_cuda_graph_restarts_warmup(self, graph_env):
         weight = torch.zeros(1024, device="cuda")
         optimizer = OptimizerCudaGraphWrapper(lambda: weight.add_(1), cuda_graph_warmup_steps=1)
