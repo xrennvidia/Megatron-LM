@@ -1,11 +1,13 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+from megatron.core.rerun_state_machine import RerunMode, RerunStateMachine
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
@@ -223,3 +225,49 @@ def test_grad_reduction_fence_runs_accumulation_in_full_iteration_capture(
 
     # In-flight reduce-scatters are collected before the drain and the windows closed after it.
     assert calls == (["collect", "wait", "close"] if fence_runs else ["wait"])
+
+
+@pytest.mark.skipif(not HAVE_GTP, reason="GTP requires TransformerEngine >= 2.19")
+def test_only_forward_only_capture_joins_all_gather_streams(monkeypatch):
+    """A forward-only step never reaches finalize_model_grads, which joins them otherwise."""
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    # The wrapper keeps its graphs on the class.
+    monkeypatch.setattr(FullCudaGraphWrapper, "curr_iteration", {'training': 0, 'validation': 0})
+    monkeypatch.setattr(FullCudaGraphWrapper, "cuda_graph", {'training': None, 'validation': None})
+    monkeypatch.setattr(FullCudaGraphWrapper, "result", {'training': None, 'validation': None})
+    source = torch.ones(1024, device="cuda")
+    wrapper = FullCudaGraphWrapper(lambda **_: [{"loss": source * 2}], cuda_graph_warmup_steps=0)
+
+    def step(*, forward_only):
+        return wrapper(
+            model=[torch.nn.Identity()],
+            data_iterator=None,
+            num_microbatches=1,
+            seq_length=1,
+            forward_only=forward_only,
+        )
+
+    machine = RerunStateMachine(mode=RerunMode.DISABLED)
+    try:
+        with (
+            patch("megatron.core.full_cuda_graph.get_all_rng_states", return_value={}),
+            patch("megatron.core.full_cuda_graph.get_rerun_state_machine", return_value=machine),
+            patch(
+                "megatron.core.tensor_parallel.gtp_api.wait_for_gtp_all_gather_on_current_stream"
+            ) as join,
+        ):
+            step(forward_only=False)
+            assert FullCudaGraphWrapper.cuda_graph['training'] is not None
+            join.assert_not_called()
+
+            step(forward_only=True)
+            assert FullCudaGraphWrapper.cuda_graph['validation'] is not None
+            join.assert_called_once()
+
+            # Replays run the captured join; the Python call happens at capture only.
+            step(forward_only=True)
+            join.assert_called_once()
+            wrapper.reset_cuda_graph()
+    finally:
+        torch.cuda.synchronize()
+        Utils.destroy_model_parallel()
