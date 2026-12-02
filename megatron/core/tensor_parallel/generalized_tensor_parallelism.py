@@ -2147,8 +2147,6 @@ class GTPShardedParam(torch.nn.Parameter):
             if async_op:
                 event = self._recompute_ag_event if recompute else self.ag_event
                 event.record()
-                if not recompute:
-                    self._prefetch_fwd = fwd
 
         result = results if self.is_routed_expert else results[0]
 
@@ -2156,6 +2154,11 @@ class GTPShardedParam(torch.nn.Parameter):
         #    capture-comm registration, and optional check_param_states transitions).
         if async_op:
             handle = GTPShardHandle(None, weights)
+            if not recompute:
+                self._prefetch_handle = handle
+                self._prefetch_fwd = fwd
+                if self._weight_prefetch_callback is not None:
+                    self._weight_prefetch_callback(self, fwd)
         else:
             handle = None
 
@@ -2268,8 +2271,11 @@ class GTPShardedParam(torch.nn.Parameter):
                     "cache.get() would return stale data. Check the chain's "
                     "_need_weight_prefetch flag and issuer's prefetch logic."
                 )
-        # A replica peek or CUDA graph drain can retire the Work before the GEMM.
-        if getattr(self, "_already_ag_drained", False):
+        # This handoff marker is specific to CUDA graphs: capture-side wait_async_comms drains
+        # the producer's Work handle and sets it. In eager execution, the consumer drains the
+        # handle directly instead.
+        _was_drained = getattr(self, "_already_ag_drained", False)
+        if _was_drained:
             # The producer consumed the Work handle and recorded ag_event. Clear the host-side
             # handoff marker, but retain the event wait that orders this consumer after the AG.
             self._already_ag_drained = False
@@ -2295,14 +2301,6 @@ class GTPShardedParam(torch.nn.Parameter):
     ) -> None:
         """Call callback(param, fwd) at prefetch issue. Its stream can wait on param.ag_event."""
         self._weight_prefetch_callback = callback
-
-    def _issue_weight_prefetch(self, fwd, nvtx_label=None):
-        """Publish the handle and completion event before notifying a replica consumer."""
-        _, self._prefetch_handle = self._all_gather_weight(
-            async_op=True, fwd=fwd, nvtx_label=nvtx_label
-        )
-        if self._weight_prefetch_callback is not None:
-            self._weight_prefetch_callback(self, fwd)
 
     def _peek_gathered_weight(self, fwd: bool):
         """Return this weight's gathered tensor(s) WITHOUT consuming it in the prefetch chain.
@@ -2340,7 +2338,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 self._already_ag_drained = True
                 return result
             label = self._debug_name + (".fwd" if fwd else ".bwd") + ".peek"
-            self._issue_weight_prefetch(fwd, label)
+            self._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=label)
         if self._prefetch_handle is not None:
             self._wait_param_gather()
         self._already_ag_drained = True
@@ -2421,7 +2419,7 @@ class GTPShardedParam(torch.nn.Parameter):
         ):
             # Pre-AG work (quantize, ticket lookup) runs on caller's stream; the NCCL collective
             # is wrapped on ag_stream inside _all_gather_weight (see its async/sync gate).
-            self.prev_w._issue_weight_prefetch(False, nvtx_label)
+            self.prev_w._all_gather_weight(async_op=True, fwd=False, nvtx_label=nvtx_label)
 
         # The unsharded tensor has been returned, no pending work so reset state to NONE
         if GTP_CONFIG.check_param_states:
@@ -2499,7 +2497,7 @@ class GTPShardedParam(torch.nn.Parameter):
         ):
             # Pre-AG work on caller; NCCL wrap lives at the collective site
             # inside _all_gather_weight. See all_gather_and_prefetch_bwd.
-            self.next_w._issue_weight_prefetch(fwd, nvtx_label)
+            self.next_w._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=nvtx_label)
 
         # Unsharded tensor returned, no pending work → reset state to NONE. Skip during recompute:
         # a bwd-chain prefetch may hold an in-flight AG state this weight's later dgrad needs.
