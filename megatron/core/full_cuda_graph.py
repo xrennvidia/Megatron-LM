@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Optional
 
 import torch
@@ -325,6 +326,8 @@ class FullCudaGraphWrapper:
     cuda_graph = {'training': None, 'validation': None}
     result = {'training': None, 'validation': None}
     use_single_mempool = False
+    # Set by defer_capture(): steps run eagerly and no graph is captured.
+    capture_deferred = False
 
     def __init__(self, forward_backward_func, cuda_graph_warmup_steps=1, use_single_mempool=False):
         self.forward_backward_func = forward_backward_func
@@ -332,6 +335,22 @@ class FullCudaGraphWrapper:
         self.cuda_graph_warmup_steps = cuda_graph_warmup_steps
         # On the class, like the graphs: reset_cuda_graph() is a classmethod.
         FullCudaGraphWrapper.use_single_mempool = use_single_mempool
+
+    @classmethod
+    @contextmanager
+    def defer_capture(cls):
+        """Run the steps inside eagerly, and capture only at a later step.
+
+        For a step whose configuration a graph must not record, such as a retry that reads
+        sizes on the host. A stage without a graph runs its usual eager step; the first
+        step after the block can capture once the warmup is complete.
+        """
+        previous = cls.capture_deferred
+        cls.capture_deferred = True
+        try:
+            yield
+        finally:
+            cls.capture_deferred = previous
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
@@ -398,7 +417,11 @@ class FullCudaGraphWrapper:
             # memory next to the training graph's pool, which they cannot use; captured, the
             # step takes it from that shared pool instead.
             warmup_steps = 0
-        if FullCudaGraphWrapper.cuda_graph[training_str] is None and curr_iteration >= warmup_steps:
+        if (
+            FullCudaGraphWrapper.cuda_graph[training_str] is None
+            and curr_iteration >= warmup_steps
+            and not FullCudaGraphWrapper.capture_deferred
+        ):
             logger.info(f'Capture CUDA graph for {training_str}!!!')
             _warn_once_if_allocator_holds_marked_blocks()
             if hasattr(torch.autograd.graph, 'set_override_stale_capture_stream'):
@@ -420,13 +443,15 @@ class FullCudaGraphWrapper:
             capture_stream = get_shared_capture_stream()
             symmetric_wgrad_pool.reset_completed_reuse_events()
             rerun_state_machine = get_rerun_state_machine()
-            # torch.compile guards on the grad mode, so a forward-only step recompiles every
-            # compiled function it calls, and PyTorch refuses to compile during a capture.
-            # Use the code that is already compiled and run the rest uncompiled: the graph
-            # records the resulting kernels either way.
+            # torch.compile guards on the grad mode, so a forward-only step after the training
+            # warmup recompiles every compiled function it calls, and PyTorch refuses to
+            # compile during a capture. The validation capture uses the code that is already
+            # compiled and runs the rest uncompiled: the graph records the resulting kernels
+            # either way. Training keeps the default stance, so a guard miss there fails the
+            # capture instead of putting uncompiled kernels into the training graph.
             with (
                 no_gc_during_capture(),
-                torch.compiler.set_stance("eager_on_recompile"),
+                nullcontext() if training else torch.compiler.set_stance("eager_on_recompile"),
                 capture_constants(FullCudaGraphWrapper.cuda_graph[training_str]),
                 torch.cuda.graph(
                     FullCudaGraphWrapper.cuda_graph[training_str],
