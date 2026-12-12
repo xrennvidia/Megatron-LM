@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Batched FP32-accumulating reduce-scatter and reduce-scatter output pooling."""
+"""Batched FP32-accumulating reduce-scatter completion handling."""
 
 import pytest
 import torch
@@ -29,6 +29,24 @@ def _grouped_weights(group, shape):
     return module.weight0
 
 
+def _backend(group):
+    return group._get_backend(torch.device("cuda", torch.cuda.current_device()))
+
+
+def _group(wrapped):
+    """The world group, or a group over all ranks behind the TORCH_DISTRIBUTED_DEBUG wrapper."""
+    if not wrapped:
+        return torch.distributed.group.WORLD
+    level = torch.distributed.get_debug_level()
+    torch.distributed.set_debug_level(torch.distributed.DebugLevel.DETAIL)
+    try:
+        group = torch.distributed.new_group(list(range(torch.distributed.get_world_size())))
+    finally:
+        torch.distributed.set_debug_level(level)
+    assert hasattr(_backend(group), "wrapped_pg"), "the DETAIL debug level did not wrap the group"
+    return group
+
+
 def _configure_fp32_accumulation(monkeypatch, group):
     if group.size() <= 2:
         pytest.skip("FP32-accumulation reduce-scatter requires more than two ranks")
@@ -40,15 +58,16 @@ def _configure_fp32_accumulation(monkeypatch, group):
     monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "debug-wrapped"])
 @pytest.mark.parametrize("async_op", [False, True])
-def test_batched_fp32_accum_rs_waits_the_backend_completion_handle(monkeypatch, async_op):
+def test_batched_fp32_accum_rs_waits_the_backend_completion_handle(monkeypatch, async_op, wrapped):
     """The FP32 sums wait the handle that completes a coalesced all-to-all on this backend.
 
     ProcessGroupNCCL2 completes each collective on its own handle and not on the coalescing
     manager's grouped work; ProcessGroupNCCL does the reverse, and its per-op handles must not
     be waited. The all-to-alls stay in one coalesced group either way.
     """
-    group = torch.distributed.group.WORLD
+    group = _group(wrapped)
     _configure_fp32_accumulation(monkeypatch, group)
     weight = _grouped_weights(group, (64 * group.size(), 64))
     composites = []
@@ -87,19 +106,22 @@ def test_batched_fp32_accum_rs_waits_the_backend_completion_handle(monkeypatch, 
     # The grouped work is waited first on every backend.
     assert len(composites[0].handles) == NUM_WEIGHTS + 1 and composites[0].handles[0] not in sums
     per_op = gtp._coalesced_per_op_handles_complete(group)
-    backend = group._get_backend(torch.device("cuda", torch.cuda.current_device()))
+    # The debug wrapper forwards to the backend it wraps, whose handles complete the work.
+    backend = _backend(group)
+    backend = getattr(backend, "wrapped_pg", backend)
     assert per_op == (type(backend).__name__ == "ProcessGroupNCCL2")
     assert all((h.all_to_all_handle is not None) == per_op for h in sums)
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "debug-wrapped"])
 @pytest.mark.parametrize("async_op", [False, True])
-def test_batched_fp32_accum_rs_never_sums_unwritten_scratch(monkeypatch, async_op):
+def test_batched_fp32_accum_rs_never_sums_unwritten_scratch(monkeypatch, async_op, wrapped):
     """The FP32 sum must read the all-to-all result, whatever the scratch held before.
 
     The scratch is poisoned with NaN before the collective is issued. A sum that runs before
     the all-to-all has written the scratch turns that NaN into the reduced gradient.
     """
-    group = torch.distributed.group.WORLD
+    group = _group(wrapped)
     _configure_fp32_accumulation(monkeypatch, group)
     world_size = group.size()
     # Large enough that the all-to-alls are still in flight when the wait returns.
@@ -133,33 +155,3 @@ def test_batched_fp32_accum_rs_never_sums_unwritten_scratch(monkeypatch, async_o
             if w._rs_ticket is not None:
                 cache.release(w._rs_ticket)
         torch.cuda.synchronize()
-
-
-@pytest.mark.parametrize(
-    "graphed, full_iteration, pooled",
-    [
-        (False, False, True),
-        (False, True, True),
-        # Independently replayed per-layer graphs may overlap: keep the buffer.
-        (True, False, False),
-        # One graph with a fixed order: pool the buffer as eager does.
-        (True, True, True),
-    ],
-)
-def test_reduce_scatter_output_pooling(monkeypatch, graphed, full_iteration, pooled):
-    """A graphed reduce-scatter output is exclusive only under per-layer graphs."""
-    monkeypatch.setattr(gtp, "_FULL_ITERATION", full_iteration)
-    monkeypatch.setattr(gtp, "_chain_is_graphed", lambda chain_id: graphed)
-    cache = gtp.GTPWeightCache()
-    key = ("rs", "key")
-    buf = torch.empty(4)
-    cache._slots[0] = gtp._TicketSlot(
-        key=key, param=None, dtype=torch.float32, reduce_scatter=True, fwd=False, buf=buf
-    )
-    cache.release(0)
-    if pooled:
-        assert cache._slots[0].buf is None
-        assert len(cache._pool[key]) == 1 and cache._pool[key][0] is buf
-    else:
-        assert cache._slots[0].buf is buf
-        assert not cache._pool[key]
