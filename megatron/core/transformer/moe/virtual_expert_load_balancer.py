@@ -13,7 +13,7 @@ import gc
 import math
 import weakref
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -774,9 +774,34 @@ class VirtualExpertLoadBalancer:
             cls.grad_stream = torch.cuda.Stream(device=self.device)
         storage = cls.storages.get(config)
         if storage is None:
-            peer_bank = cls.storages.get(replace(config, bank=1 - config.bank))
+            grad_key = (
+                config.group_name,
+                config.device,
+                config.ep_size,
+                config.num_local_experts,
+                config.member_shapes,
+                config.grad_dtype,
+                config.gtp,
+            )
+            shared_grad = next(
+                (
+                    existing
+                    for cfg, existing in cls.storages.items()
+                    if (
+                        cfg.group_name,
+                        cfg.device,
+                        cfg.ep_size,
+                        cfg.num_local_experts,
+                        cfg.member_shapes,
+                        cfg.grad_dtype,
+                        cfg.gtp,
+                    )
+                    == grad_key
+                ),
+                None,
+            )
             storage = _VirtualExpertStorage(
-                self.group, config, tuple(p[0] for p in parameters), peer_bank
+                self.group, config, tuple(p[0] for p in parameters), shared_grad
             )
             cls.storages[config] = storage
         self.virtual_experts = _VirtualExperts(storage, parameters, self)
