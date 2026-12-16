@@ -12,6 +12,7 @@ import torch
 
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.rerun_state_machine import get_rerun_state_machine
+from megatron.core.tensor_parallel.gtp_api import wait_for_gtp_all_gather_on_current_stream
 from megatron.core.tensor_parallel.gtp_symmetric_memory import symmetric_wgrad_pool
 from megatron.core.tensor_parallel.random import (
     cudagraph_needs_generator_registration,
@@ -415,14 +416,7 @@ class FullCudaGraphWrapper:
                 if not training:
                     # A forward-only step never reaches finalize_model_grads, which is where
                     # the GTP side streams are otherwise joined into the capturing stream.
-                    from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
-
-                    if HAVE_GTP:
-                        from megatron.core.tensor_parallel.gtp_api import (
-                            wait_for_gtp_all_gather_on_current_stream,
-                        )
-
-                        wait_for_gtp_all_gather_on_current_stream()
+                    wait_for_gtp_all_gather_on_current_stream()
             torch.cuda.synchronize()
             torch.distributed.barrier()
             logger.info(f'CUDA graph capture done for {training_str}!!!')
@@ -436,6 +430,8 @@ class FullCudaGraphWrapper:
                 FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(
                     *args, **kwargs
                 )
+                if not training:
+                    wait_for_gtp_all_gather_on_current_stream()
             caller_stream.wait_stream(warmup_stream)
         else:
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
