@@ -5235,6 +5235,9 @@ def train(
                         and tensor_metric_observer.has_due_metrics(iteration)
                     )
                 )
+                if os.environ.get("MOONEP_LB_PROFILE_PATH"):
+                    from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
+                    VirtualExpertLoadBalancer.reset_lb_profile_step()
                 (
                     loss_dict,
                     skipped_iter,
@@ -5253,6 +5256,9 @@ def train(
                     tensor_metric_observer=tensor_metric_observer,
                 )
                 ft_integration.on_training_step_end()
+                if os.environ.get("MOONEP_LB_PROFILE_PATH"):
+                    from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
+                    VirtualExpertLoadBalancer.record_lb_profile_step(iteration + 1, flush=(bool(args.exit_interval) and iteration + 1 >= args.exit_interval))
                 if _maybe_raise_workload_exception is not None and iteration != start_iteration:
                     _maybe_raise_workload_exception()
                 # Fault delay timing can start at the end of iteration N. Self-firing faults

@@ -9,6 +9,9 @@ redundant experts planned online from the router output.
 
 from __future__ import annotations
 
+import json
+import os
+
 import gc
 import math
 import weakref
@@ -626,6 +629,13 @@ class VirtualExpertLoadBalancer:
     grad_stream: torch.cuda.Stream | None = None
     last_forward = None
     next_bank = 0
+    _lb_stats: torch.Tensor | None = None
+    _lb_remote_mask: torch.Tensor | None = None
+    _lb_rank_ids: torch.Tensor | None = None
+    _lb_call_idx: int = 0
+    _lb_num_calls: int = 0
+    _lb_history: list = []
+    _lb_ep_size: int = 1
 
     def initialize_virtual_expert_load_balancer(
         self,
@@ -772,6 +782,17 @@ class VirtualExpertLoadBalancer:
                 torch.cuda.Stream(device=self.device),
             )
             cls.grad_stream = torch.cuda.Stream(device=self.device)
+            if os.environ.get("MOONEP_LB_PROFILE_PATH"):
+                num_exp = self.ep_size * self.num_owned_experts
+                cls._lb_ep_size = self.ep_size
+                cls._lb_stats = torch.zeros((64, 9), dtype=torch.float32, device=self.device)
+                exp_owner = torch.arange(num_exp, device=self.device) // self.num_owned_experts
+                ranks = torch.arange(self.ep_size, device=self.device)
+                cls._lb_remote_mask = (exp_owner[:, None] != ranks[None, :]).float()
+                cls._lb_rank_ids = ranks.view(self.ep_size, 1, 1)
+                cls._lb_call_idx = 0
+                cls._lb_num_calls = 0
+                cls._lb_history = []
         storage = cls.storages.get(config)
         if storage is None:
             grad_key = (
@@ -811,6 +832,55 @@ class VirtualExpertLoadBalancer:
             experts.linear_fc1.register_forward_pre_hook(
                 partial(type(self)._wait_weight_push, weakref.proxy(self))
             )
+
+    @classmethod
+    def reset_lb_profile_step(cls) -> None:
+        cls._lb_call_idx = 0
+
+    @classmethod
+    def record_lb_profile_step(cls, iteration: int, flush: bool = False) -> None:
+        out_path = os.environ.get("MOONEP_LB_PROFILE_PATH")
+        if not out_path or cls._lb_stats is None or cls._lb_num_calls == 0:
+            return
+        n = min(cls._lb_num_calls, cls._lb_stats.shape[0])
+        local = cls._lb_stats[:n].contiguous()
+        world = torch.distributed.get_world_size()
+        rank = torch.distributed.get_rank()
+        gather_list = [torch.empty_like(local) for _ in range(world)] if rank == 0 else None
+        torch.distributed.gather(local, gather_list=gather_list, dst=0)
+        if rank == 0:
+            ep = cls._lb_ep_size
+            rep_idxs = list(range(0, world, ep))
+            arr = torch.stack([gather_list[r] for r in rep_idxs], dim=0).cpu().tolist()
+            cls._lb_history.append({"iter": int(iteration), "ep_size": int(ep), "num_layers": int(n), "data": arr})
+            exch_per_rank = [arr[g][l][0] / ep for g in range(len(rep_idxs)) for l in range(n)]
+            exch_recv_max = [arr[g][l][1] for g in range(len(rep_idxs)) for l in range(n)]
+            pre_rank = [arr[g][l][3] for g in range(len(rep_idxs)) for l in range(n)]
+            post_rank = [arr[g][l][4] for g in range(len(rep_idxs)) for l in range(n)]
+            pre_exp = [arr[g][l][5] for g in range(len(rep_idxs)) for l in range(n)]
+            moved = [arr[g][l][6] for g in range(len(rep_idxs)) for l in range(n)]
+            if iteration in (1, 2, 3, 4, 5, 10) or iteration % 20 == 0 or flush:
+                print(
+                    f"[MoonEP-LB iter={iteration:3d}] "
+                    f"exch/rank/layer={sum(exch_per_rank)/len(exch_per_rank):.2f} (per_step={sum(exch_per_rank)/len(rep_idxs):.1f}, max_recv={max(exch_recv_max):.0f}/8) | "
+                    f"pre max/avg rank={sum(pre_rank)/len(pre_rank):.3f} (max={max(pre_rank):.3f}) | "
+                    f"post max/avg rank={sum(post_rank)/len(post_rank):.3f} (max={max(post_rank):.3f}) | "
+                    f"pre max/avg exp={sum(pre_exp)/len(pre_exp):.2f} | moved_tok={100*sum(moved)/len(moved):.1f}%",
+                    flush=True,
+                )
+            if iteration % 10 == 0 or flush:
+                tmp = out_path + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump({
+                        "metrics": [
+                            "exch_total", "exch_recv_max", "exch_push_max",
+                            "pre_rank_max_over_avg", "post_rank_max_over_avg",
+                            "pre_exp_max_over_avg", "moved_token_frac",
+                            "pre_rank_min_over_avg", "post_rank_max_over_unpadded_avg",
+                        ],
+                        "steps": cls._lb_history,
+                    }, f)
+                os.replace(tmp, out_path)
 
     @classmethod
     def finalize(cls) -> None:
@@ -893,6 +963,42 @@ class VirtualExpertLoadBalancer:
             self._plan = plan_virtual_expert_routes(
                 top_indices.long(), self.planner, self._alignment
             )
+            cls = VirtualExpertLoadBalancer
+            if cls._lb_stats is not None and torch.is_grad_enabled():
+                idx = cls._lb_call_idx
+                cls._lb_call_idx += 1
+                if idx + 1 > cls._lb_num_calls:
+                    cls._lb_num_calls = idx + 1
+                if idx < cls._lb_stats.shape[0]:
+                    counts = self.planner.gathered_counts
+                    exp_tok = counts.sum(dim=0).float()
+                    rank_tok = exp_tok.view(self.ep_size, self.num_owned_experts).sum(dim=1)
+                    avg_rank_tok = rank_tok.mean().clamp_min(1.0)
+                    pre_rank_max = rank_tok.max() / avg_rank_tok
+                    pre_rank_min = rank_tok.min() / avg_rank_tok
+                    pre_exp_max = exp_tok.max() / exp_tok.mean().clamp_min(1.0)
+                    alloc = self.planner.field("allocation").float()
+                    post_rank_tok = alloc.sum(dim=0)
+                    post_rank_max = post_rank_tok.max() / post_rank_tok.mean().clamp_min(1.0)
+                    post_vs_unpadded = post_rank_tok.max() / avg_rank_tok
+                    moved_frac = (alloc * cls._lb_remote_mask).sum() / alloc.sum().clamp_min(1.0)
+                    etc = self._plan.experts_to_copy
+                    valid = etc >= 0
+                    exch_total = valid.sum().float()
+                    exch_recv_max = valid.sum(dim=1).max().float()
+                    owner = torch.where(valid, etc // self.num_owned_experts, -1)
+                    exch_push_max = (owner.unsqueeze(0) == cls._lb_rank_ids).sum(dim=(1, 2)).max().float()
+                    cls._lb_stats[idx].copy_(torch.stack([
+                        exch_total,
+                        exch_recv_max,
+                        exch_push_max,
+                        pre_rank_max,
+                        post_rank_max,
+                        pre_exp_max,
+                        moved_frac,
+                        pre_rank_min,
+                        post_vs_unpadded,
+                    ]))
         self._plan.ready = self.planner_done
         self.virtual_experts.request_weight_push(WeightDirection.FORWARD, self._plan)
 
