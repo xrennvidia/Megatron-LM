@@ -63,6 +63,9 @@ except ImportError:
         """No-op stub: shutdown calls this unconditionally, and without the GTP
         surface no pool can have been registered."""
 
+    def wait_for_gtp_all_gather_on_current_stream() -> None:
+        """No-op stub: full-iteration validation calls this unconditionally."""
+
 
 __all__ = [
     "HAVE_GTP",
