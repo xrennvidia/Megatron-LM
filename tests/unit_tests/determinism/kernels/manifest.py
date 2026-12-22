@@ -1377,9 +1377,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",
             "tests/unit_tests/generalized_tensor_parallel/test_gtp_nvfp4_rowwise_only.py",
+            "tests/unit_tests/generalized_tensor_parallel/test_gtp_wgrad_rs_lag.py",
         ),
         notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
-        "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream dispatch. "
+        "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream "
+        "dispatch and lag-K event-guarded symmetric wgrad buffer reuse. "
         "Native NVFP4 shards that keep only their rowwise half are gathered rowwise into pooled "
         "symmetric scratch and transposed locally into columnwise output buffers: eager sync/async "
         "gathers, userbuffer pool placement, and a 4-rank CUDA graph replay with changing shard "
