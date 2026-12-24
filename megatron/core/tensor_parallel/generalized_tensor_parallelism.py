@@ -566,6 +566,9 @@ def drain_inflight_wgrad_reduce_scatters_for_params(params) -> None:
 
 def _finalize_wgrad_accumulation() -> None:
     """Flush outstanding contributions and forget this accumulation window's counts."""
+    from megatron.core.tensor_parallel.gtp_symm_embedding import finalize_symm_embedding_grads
+
+    finalize_symm_embedding_grads(calculate_per_token_loss=GTP_CONFIG.calculate_per_token_loss)
     for param in list(_GTP_PENDING_WGRAD_ACCUM):
         param.flush_accumulated_wgrad()  # no-op if the final consume already flushed
         param._wgrad_accum_window.reset()
@@ -1719,6 +1722,11 @@ def _end_gather_iteration() -> None:
                     plan.consumes = []
             plan.cursor = 0
     _COLD_START_DUE["fwd"] = _COLD_START_DUE["bwd"] = True
+    from megatron.core.tensor_parallel.gtp_symm_embedding import (
+        end_symm_embedding_forward_iteration,
+    )
+
+    end_symm_embedding_forward_iteration()
 
 
 class GTPShardedParam(torch.nn.Parameter):
@@ -3951,26 +3959,79 @@ class GTPEmbeddingWeight(torch.autograd.Function):
 
 
 class GTPEmbeddingLookup(torch.autograd.Function):
-    """All-gather the embedding weight, perform the lookup, and accumulate its gradient directly
-    into the GTP wgrad buffer (symmetric RS send slot / accumulation buffer).
+    """Embedding lookup over a vocab-sharded GTP weight.
+
+    Uses symmetric-memory token-routed peer reads and remote FP32 gradient scatters when
+    available (avoiding full-table all-gather and reduce-scatter); otherwise falls back to
+    all-gathering the weight and accumulating its gradient directly into the GTP wgrad buffer.
     """
 
     @staticmethod
-    def forward(ctx, ids, sharded_weight):
-        """All-gather the full embedding weight across the GTP group and run the lookup."""
+    def forward(ctx, ids, sharded_weight, use_symm_memory: bool = False):
+        """Perform the embedding lookup using symmetric memory when enabled & available, else AG."""
+        symm_state = None
+        symm_embedding_forward = None
+        if use_symm_memory:
+            from megatron.core.tensor_parallel.gtp_symm_embedding import (
+                get_or_init_symm_embedding_state,
+                symm_embedding_forward,
+            )
+
+            symm_state = get_or_init_symm_embedding_state(sharded_weight)
+        if symm_state is not None and symm_embedding_forward is not None:
+            first_call = not symm_state.weight_published
+            if first_call:
+                ensure_params_ready(sharded_weight._weights)
+            out = symm_embedding_forward(ids, sharded_weight, symm_state)
+            if first_call and GTP_CONFIG.weight_prefetch:
+                # Issue the dense chain head's AG after embedding lookup so embedding overlaps with
+                # the next DDP param-gather bucket rather than blocking behind it.
+                plan = (
+                    sharded_weight._get_chain_state(sharded_weight.chain_id)["fwd"]
+                    if sharded_weight._residency_enabled()
+                    else None
+                )
+                if plan is not None and plan.prefetches is not None:
+                    if _COLD_START_DUE["fwd"]:
+                        _issue_cold_starts(True, consumer=sharded_weight)
+                elif (
+                    sharded_weight.next_w is not None
+                    and sharded_weight.next_w._need_weight_prefetch
+                ):
+                    sharded_weight.next_w._all_gather_weight(async_op=True, fwd=True)
+            ctx.symm_state = symm_state
+            ctx.save_for_backward(ids, sharded_weight)
+            return out
+
         weight = sharded_weight.all_gather_and_prefetch(fwd=True)
+        ctx.symm_state = None
         ctx.save_for_backward(ids, sharded_weight)
         return F.embedding(ids, weight)
 
     @staticmethod
     def backward(ctx, grad_output):
-        """Accumulate the sparse embedding gradient into the GTP wgrad buffer and reduce-scatter."""
+        """Accumulate the sparse embedding gradient into peer shards or the GTP wgrad buffer."""
+        ids, sharded_weight = ctx.saved_tensors
+        if ctx.symm_state is not None:
+            from megatron.core.tensor_parallel.gtp_symm_embedding import symm_embedding_backward
+
+            return (
+                None,
+                symm_embedding_backward(
+                    ids,
+                    grad_output,
+                    sharded_weight,
+                    ctx.symm_state,
+                    calculate_per_token_loss=GTP_CONFIG.calculate_per_token_loss,
+                ),
+                None,
+            )
+
         from megatron.core.fusions.fused_embedding_wgrad import (
             accumulate_embedding_wgrad,
             can_accumulate_embedding_wgrad,
         )
 
-        ids, sharded_weight = ctx.saved_tensors
         wgrad_buf = sharded_weight.get_wgrad_tensor()
         accum = sharded_weight.record_wgrad_consume(wgrad_buf)
         if not accum:
@@ -3983,7 +4044,7 @@ class GTPEmbeddingLookup(torch.autograd.Function):
                     grad_output, ids, wgrad_buf.shape[0], -1, False
                 )
             )
-        return None, sharded_weight.wgrad_reduce_scatter(wgrad_buf)
+        return None, sharded_weight.wgrad_reduce_scatter(wgrad_buf), None
 
 
 def reset_gtp_state():
@@ -4013,6 +4074,9 @@ def reset_gtp_state():
     _INFLIGHT_WGRAD_RS_AT_FENCE.clear()
     clear_graph_wgrad_rings()
     clear_eager_wgrad_rings()
+    from megatron.core.tensor_parallel.gtp_symm_embedding import reset_symm_embedding_state
+
+    reset_symm_embedding_state()
     for param in _GTP_PARAMS:
         for attr in (
             "_gtp_graph_wgrad_ring_slot",
