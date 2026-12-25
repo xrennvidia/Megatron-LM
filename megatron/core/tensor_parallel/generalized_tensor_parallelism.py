@@ -571,9 +571,6 @@ def drain_inflight_wgrad_reduce_scatters_for_params(params) -> None:
 
 def _finalize_wgrad_accumulation() -> None:
     """Flush outstanding contributions and forget this accumulation window's counts."""
-    from megatron.core.tensor_parallel.gtp_symm_embedding import finalize_symm_embedding_grads
-
-    finalize_symm_embedding_grads(calculate_per_token_loss=GTP_CONFIG.calculate_per_token_loss)
     for param in list(_GTP_PENDING_WGRAD_ACCUM):
         param.flush_accumulated_wgrad()  # no-op if the final consume already flushed
         param._wgrad_accum_window.reset()
@@ -719,6 +716,11 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     _join_streams_into_current([*_AG_STREAMS.values(), *_RS_STREAMS.values()])
     # The optimizer changes the shards next: no gather buffer holds a current weight after this.
     _end_gather_iteration()
+    # Flush deferred symmetric-memory embedding gradients after GTP RS drains/joins (including
+    # during CUDA-graph capture so full-iteration graphs capture the flush before DDP grad sync).
+    from megatron.core.tensor_parallel.gtp_symm_embedding import finalize_symm_embedding_grads
+
+    finalize_symm_embedding_grads(calculate_per_token_loss=GTP_CONFIG.calculate_per_token_loss)
     # AFTER the joins: this fires grad-ready, which can dispatch a DP collective that would
     # race peers' main_grad.add_ still queued on rs_stream. Whole-step capture finalizes the
     # accumulation too: it is part of the captured step, and skipping it would drop a wgrad that
