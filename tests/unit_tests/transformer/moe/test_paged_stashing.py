@@ -581,8 +581,6 @@ class MoEModelTestContainer:
             recompute_method=kwargs.get("recompute_method"),
             recompute_num_layers=kwargs.get("recompute_num_layers"),
             recompute_granularity=kwargs.get("recompute_granularity", None),
-            recompute_method=kwargs.get("recompute_method", None),
-            recompute_num_layers=kwargs.get("recompute_num_layers", None),
             recompute_modules=kwargs.get("recompute_modules", None),
             moe_router_force_biased=kwargs.get("moe_router_force_biased", None),
             # Shrinking the CUDA factor and zeroing the CPU one (no host-spill fallback) is how
